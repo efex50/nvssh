@@ -2,7 +2,11 @@
 
 Single-binary, zero-dependency SSH headless Neovim session manager (`tmux`/`shpool`-style) with embedded [termmouse.nvim](https://github.com/efex50/termmouse.nvim).
 
-## Build & Install
+All plugins, LSPs, and configs stay on the remote server. Client machines (Linux, macOS, Windows) only need `ssh`, `nvim` (or `neovide` with `--gui`), and the `nvssh` binary.
+
+## Install
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/efex50/nvssh/releases) (`nvssh-linux-x86_64` or `nvssh-windows-x86_64.exe`), or build from source:
 
 ```sh
 cargo build --release
@@ -36,7 +40,7 @@ nvssh efeserver --kill 0
 
 - `:q` / `:qa` — closes the headless Neovim session on the server and disconnects.
 - `:detach` — disconnects the local UI while keeping the headless Neovim session alive on the server.
-- `Ctrl-z` — suspends the local client and returns to your local shell while keeping the SSH tunnel alive (`fg` resumes seamlessly).
+- `Ctrl-z` — suspends the local client and returns to your local shell while keeping the SSH tunnel alive (`fg` resumes seamlessly on Unix).
 - `<M-m>` (Alt+m) — toggles embedded `termmouse.nvim` inside `:terminal` buffers (`<C-Up>`/`<C-Down>` scrolls Claude Code / Codex / htop TUIs with the keyboard, arrows move cursor, `<CR>` clicks/drags, `<Esc>` exits mouse mode).
 
 ## Port & Options

@@ -1,9 +1,13 @@
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::process::Child;
 
 pub const DEFAULT_STATIC_PORT: u16 = 6666;
 
@@ -82,16 +86,21 @@ pub fn run_remote_oneshot(host: &str, compress: bool, script: &str) -> Result<St
     Ok(stdout)
 }
 
-/// Manages an isolated SSH ControlMaster connection so that:
-/// 1. Only a single SSH handshake/auth happens for both session setup and port forwarding.
-/// 2. The background ControlMaster stays alive across Ctrl-z (SIGTSTP) suspend/fg cycles.
-/// 3. Dropping the handle cleanly tears down the tunnel and master connection.
+/// Manages an SSH session and port forward to the remote headless Neovim socket.
+///
+/// - On Unix: uses an isolated `ControlMaster` connection so only a single SSH
+///   handshake happens and the tunnel stays alive across `Ctrl-z` (`SIGTSTP`)
+///   suspend/`fg` cycles.
+/// - On Windows: OpenSSH does not support `ControlMaster`, so it runs the remote
+///   setup over `ssh -T` and spawns a dedicated `ssh -N -L` child tunnel process.
+#[cfg(unix)]
 pub struct SshMaster {
     host: String,
     ctl_path: PathBuf,
     active: bool,
 }
 
+#[cfg(unix)]
 impl SshMaster {
     pub fn connect_and_run(
         host: &str,
@@ -157,7 +166,7 @@ impl SshMaster {
         Ok((master, stdout))
     }
 
-    pub fn forward_unix_socket(&self, local_port: u16, remote_sock: &str) -> Result<(), String> {
+    pub fn forward_unix_socket(&mut self, local_port: u16, remote_sock: &str) -> Result<(), String> {
         let ctl_opt = format!("ControlPath={}", self.ctl_path.display());
         let forward_spec = format!("127.0.0.1:{local_port}:{remote_sock}");
 
@@ -185,7 +194,7 @@ impl SshMaster {
             ));
         }
 
-        wait_for_local_tcp(local_port, Duration::from_secs(5))
+        wait_for_local_tcp(local_port, Duration::from_secs(5), None)
     }
 
     pub fn close(&mut self) {
@@ -204,22 +213,101 @@ impl SshMaster {
     }
 }
 
+#[cfg(windows)]
+pub struct SshMaster {
+    host: String,
+    compress: bool,
+    tunnel: Option<Child>,
+}
+
+#[cfg(windows)]
+impl SshMaster {
+    pub fn connect_and_run(
+        host: &str,
+        compress: bool,
+        script: &str,
+    ) -> Result<(Self, String), String> {
+        let stdout = run_remote_oneshot(host, compress, script)?;
+        Ok((
+            Self {
+                host: host.to_string(),
+                compress,
+                tunnel: None,
+            },
+            stdout,
+        ))
+    }
+
+    pub fn forward_unix_socket(&mut self, local_port: u16, remote_sock: &str) -> Result<(), String> {
+        let forward_spec = format!("127.0.0.1:{local_port}:{remote_sock}");
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-N",
+            "-T",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
+        if self.compress {
+            cmd.arg("-C");
+        }
+        cmd.args(["-L", &forward_spec, &self.host])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn SSH tunnel: {e}"))?;
+
+        if let Err(e) = wait_for_local_tcp(local_port, Duration::from_secs(10), Some(&mut child)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+
+        self.tunnel = Some(child);
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        if let Some(mut child) = self.tunnel.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl Drop for SshMaster {
     fn drop(&mut self) {
         self.close();
     }
 }
 
-fn wait_for_local_tcp(port: u16, timeout: Duration) -> Result<(), String> {
+#[cfg(unix)]
+type TunnelChild = std::process::Child;
+#[cfg(windows)]
+type TunnelChild = Child;
+
+fn wait_for_local_tcp(
+    port: u16,
+    timeout: Duration,
+    mut child: Option<&mut TunnelChild>,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let addr = format!("127.0.0.1:{port}");
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     while Instant::now() < deadline {
-        if TcpStream::connect_timeout(
-            &addr.parse().unwrap(),
-            Duration::from_millis(100),
-        )
-        .is_ok()
-        {
+        if let Some(c) = child.as_deref_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                return Err(format!(
+                    "SSH tunnel exited early ({status}) before port 127.0.0.1:{port} became ready"
+                ));
+            }
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(25));
